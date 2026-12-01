@@ -41,6 +41,7 @@ export default function FeesPage() {
   const [filterStatus, setFilterStatus] = useState('');
   const [search, setSearch] = useState('');
   const [page, setPage] = useState(1);
+  const [limit, setLimit] = useState('all');
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
   const [summary, setSummary] = useState({ totalGenerated: 0, totalPaid: 0, totalDues: 0 });
@@ -69,8 +70,8 @@ export default function FeesPage() {
         class: filterClass,
         status: filterStatus,
         search: debouncedSearch,
-        page,
-        limit: 10,
+        page: limit === 'all' ? 1 : page,
+        limit: limit === 'all' ? 5000 : Number(limit),
         startDate,
         endDate
       });
@@ -82,7 +83,7 @@ export default function FeesPage() {
     } finally {
       setLoading(false);
     }
-  }, [filterMonth, filterClass, filterStatus, debouncedSearch, page, startDate, endDate]);
+  }, [filterMonth, filterClass, filterStatus, debouncedSearch, page, limit, startDate, endDate]);
 
   useEffect(() => {
     if (currentCampus && currentSession) fetchFees();
@@ -282,9 +283,9 @@ export default function FeesPage() {
                 <p className="t-muted font-bold uppercase tracking-wider text-sm">No challans found</p>
               </div>
             ) : (
-              <div className="table-scroll">
+              <div className="table-scroll max-h-[65vh] overflow-y-auto">
                 <table className="w-full text-xs rtable">
-                  <thead className="bg-surface-2 border-b border-line t-muted uppercase text-[10px] font-bold tracking-wider">
+                  <thead className="bg-solid border-b border-line t-muted uppercase text-[10px] font-bold tracking-wider sticky top-0 z-10">
                     <tr>
                       <th className="text-left px-5 py-4">Challan No</th>
                       <th className="text-left px-5 py-4">Student</th>
@@ -292,6 +293,7 @@ export default function FeesPage() {
                       <th className="text-left px-5 py-4">Prev. Dues</th>
                       <th className="text-left px-5 py-4">Current Fee</th>
                       <th className="text-left px-5 py-4">Annual Fee</th>
+                      <th className="text-left px-5 py-4">Discount</th>
                       <th className="text-left px-5 py-4">Total Amount</th>
                       <th className="text-left px-5 py-4">Paid / Due</th>
                       <th className="text-left px-5 py-4">Status</th>
@@ -304,6 +306,7 @@ export default function FeesPage() {
                       const currentFee = (f.tuitionFee||0) + (f.transportFee||0) + (f.miscFee||0) + (f.examFee||0);
                       const annualNow = f.annualFee || 0;
                       const annualPrev = f.previousAnnualDues || 0;
+                      const discount = f.discount || 0;
                       const paid = f.amountPaid || 0;
                       const due = f.balance || 0;
                       
@@ -343,6 +346,11 @@ export default function FeesPage() {
                                 {annualPrev > 0 && <div className="t-bad text-[10px] font-medium">Prev: {annualPrev.toLocaleString()}</div>}
                               </div>
                             )}
+                          </td>
+                          <td data-label="Discount" className="px-5 py-4">
+                            <span className={discount > 0 ? 't-warn font-bold' : 't-muted font-medium'}>
+                              Rs {discount.toLocaleString()}
+                            </span>
                           </td>
                           <td data-label="Total Amount" className="px-5 py-4 font-black t-body">Rs {f.totalAmount?.toLocaleString()}</td>
                           <td data-label="Paid / Due" className="px-5 py-4">
@@ -405,13 +413,37 @@ export default function FeesPage() {
                 </table>
               </div>
             )}
-            {/* Pagination */}
-            {!loading && pagination.pages > 1 && (
-              <div className="px-5 py-4 border-t border-line flex flex-col sm:flex-row items-center justify-between gap-3">
-                <p className="text-xs t-muted font-medium">Page {pagination.page} of {pagination.pages}</p>
-                <div className="flex gap-1">
-                  <button disabled={page === 1} onClick={() => setPage(p => p - 1)} className="p-1.5 t-muted hover:t-body disabled:opacity-20 disabled:cursor-not-allowed border border-line rounded-xl transition bg-surface-2"><ChevronLeft size={14}/></button>
-                  <button disabled={page === pagination.pages} onClick={() => setPage(p => p + 1)} className="p-1.5 t-muted hover:t-body disabled:opacity-20 disabled:cursor-not-allowed border border-line rounded-xl transition bg-surface-2"><ChevronRight size={14}/></button>
+            {/* Footer / Pagination */}
+            {!loading && fees.length > 0 && (
+              <div className="px-5 py-3.5 border-t border-line flex flex-col sm:flex-row items-center justify-between gap-3 bg-surface-2">
+                <p className="text-xs t-muted font-medium">
+                  Showing <span className="font-bold t-body">{fees.length}</span> of{' '}
+                  <span className="font-bold t-body">{pagination.total}</span> challans
+                  {limit !== 'all' && pagination.pages > 1 && (
+                    <span className="ml-2 t-faint">(Page {pagination.page} of {pagination.pages})</span>
+                  )}
+                </p>
+                <div className="flex items-center gap-3">
+                  <div className="flex items-center gap-2">
+                    <span className="text-[10px] uppercase font-bold tracking-wider t-muted">Rows:</span>
+                    <select
+                      value={limit}
+                      onChange={e => { setLimit(e.target.value); setPage(1); }}
+                      className="bg-surface border border-line rounded-xl px-2.5 py-1.5 text-xs font-semibold t-body focus:outline-none focus:ring-2 focus:ring-brand cursor-pointer"
+                    >
+                      <option value="all" className="bg-surface-2">All</option>
+                      <option value="25" className="bg-surface-2">25</option>
+                      <option value="50" className="bg-surface-2">50</option>
+                      <option value="100" className="bg-surface-2">100</option>
+                      <option value="250" className="bg-surface-2">250</option>
+                    </select>
+                  </div>
+                  {limit !== 'all' && pagination.pages > 1 && (
+                    <div className="flex gap-1">
+                      <button disabled={page === 1} onClick={() => setPage(p => p - 1)} className="p-1.5 t-muted hover:t-body disabled:opacity-20 disabled:cursor-not-allowed border border-line rounded-xl transition bg-surface"><ChevronLeft size={14}/></button>
+                      <button disabled={page === pagination.pages} onClick={() => setPage(p => p + 1)} className="p-1.5 t-muted hover:t-body disabled:opacity-20 disabled:cursor-not-allowed border border-line rounded-xl transition bg-surface"><ChevronRight size={14}/></button>
+                    </div>
+                  )}
                 </div>
               </div>
             )}

@@ -6,7 +6,7 @@ const StudentAcademicRecord = require('../models/StudentAcademicRecord');
 const FeePayment = require('../models/FeePayment');
 const {
   MONTHS, parseStartMonth, parseStartYear, buildDueMonthRange, absMonth, monthAfter,
-  resolveAccurateDueMonthRange, computePaidUpToMonth,
+  resolveAccurateDueMonthRange, computePaidUpToMonth, computePaidUpToAbs,
 } = require('../utils/feeMonths');
 const { withTransaction, sessionOpts } = require('../utils/transaction');
 
@@ -14,15 +14,44 @@ const { withTransaction, sessionOpts } = require('../utils/transaction');
 // blanket 500 — the UI surfaces these messages verbatim to the user.
 const badRequest = (message) => Object.assign(new Error(message), { statusCode: 400 });
 
-// The first still-unpaid month of a challan. When some months have already been
-// paid (paidUpToMonth set), the outstanding balance begins the month after; the
-// remainder of the range falls back to the labelled start month.
-const outstandingStartMonth = (challan) => {
-  const paidUp = computePaidUpToMonth(challan, (challan.amountPaid || 0) - (challan.annualPaid || 0)) || challan.paidUpToMonth;
-  if (paidUp && paidUp === challan.feeMonth && monthlyOutstanding(challan) > 0) {
-    return challan.feeMonth;
+// Shared normalizer applied when returning challans to the client so UI tables,
+// payment modals, dues reports, and printed challan overlays all receive the
+// accurate range and arrears start month.
+const formatChallanMonths = (doc) => {
+  const resolvedRange = resolveAccurateDueMonthRange(doc);
+  doc.dueMonthRange = resolvedRange;
+  if (!doc.isOpeningBalance && (doc.previousDues || 0) > 0 && resolvedRange && resolvedRange !== 'Previous Arrears') {
+    const resolvedStart = parseStartMonth(resolvedRange, doc.feeMonth);
+    if (resolvedStart && resolvedStart !== doc.feeMonth) {
+      doc.arrearsFromMonth = resolvedStart;
+    }
   }
-  return paidUp ? monthAfter(paidUp) : parseStartMonth(challan.dueMonthRange, challan.feeMonth);
+  const computedPaidUp = computePaidUpToMonth(doc, (Number(doc.amountPaid) || 0) - (Number(doc.annualPaid) || 0));
+  if (computedPaidUp) doc.paidUpToMonth = computedPaidUp;
+  return doc;
+};
+
+// Resolve a challan's true [rangeStartAbs .. feeAbs] window once, accounting for
+// legacy records whose stored dueMonthRange had a truncated start year/month.
+const effectiveRangeWindow = (challan) => {
+  let feeYear = Number(challan.feeYear) || new Date().getFullYear();
+  if (feeYear < 100) feeYear += 2000;
+  const feeIdx = MONTHS.indexOf(challan.feeMonth);
+  const feeAbs = absMonth(challan.feeMonth, feeYear);
+
+  const effectiveRange = challan.isOpeningBalance
+    ? challan.dueMonthRange
+    : resolveAccurateDueMonthRange(challan);
+  const rangeStart = parseStartMonth(effectiveRange, challan.feeMonth);
+  const rangeStartIdx = MONTHS.indexOf(rangeStart);
+  const defaultRangeStartYear = rangeStartIdx <= feeIdx ? feeYear : feeYear - 1;
+  let rangeStartYear = parseStartYear(effectiveRange, defaultRangeStartYear);
+  if (rangeStartYear < 100) rangeStartYear += 2000;
+  let rangeStartAbs = absMonth(rangeStart, rangeStartYear);
+  if (rangeStartAbs > feeAbs) {
+    rangeStartAbs = absMonth(rangeStart, defaultRangeStartYear);
+  }
+  return { feeYear, feeAbs, rangeStart, rangeStartAbs };
 };
 
 // Outstanding per bucket. Challans written before the annual-fee split existed have
@@ -106,50 +135,30 @@ const getPreviousDues = async (studentId, currentSession, session, currentFeeMon
   // must not drag the printed arrears range backwards.
   const unpaidStartAbs = (challan) => {
     if (monthlyOutstanding(challan) <= 0) return null;
-    let feeYear = Number(challan.feeYear) || new Date().getFullYear();
-    if (feeYear < 100) feeYear += 2000;
-    const feeIdx = MONTHS.indexOf(challan.feeMonth);
+    const { feeYear, feeAbs, rangeStart, rangeStartAbs } = effectiveRangeWindow(challan);
 
-    // First, resolve the range's own absolute window so we can place the
-    // candidate (= first still-unpaid month) correctly within it.
-    //
-    // WHY NOT just parseStartYear(range, defaultForCandidate)?
-    // parseStartYear extracts the year encoded at the BEGINNING of the range
-    // label (e.g. "Aug 25" → 2025 from "Aug 25 to Aug 26"). That is right for
-    // the range start, but WRONG for the candidate when the candidate falls in
-    // the range's END year. Example: range "Aug 25 to Aug 26", paid through
-    // Jan 2026 → candidate is February. The range starts in 2025, but
-    // February's correct year is 2026. The old code returned Feb 2025, which
-    // is a year before the range, creating phantom gap months.
-    const rangeStart = parseStartMonth(challan.dueMonthRange, challan.feeMonth);
-    const rangeStartIdx = MONTHS.indexOf(rangeStart);
-    const defaultRangeStartYear = rangeStartIdx <= feeIdx ? feeYear : feeYear - 1;
-    let rangeStartYear = parseStartYear(challan.dueMonthRange, defaultRangeStartYear);
-    if (rangeStartYear < 100) rangeStartYear += 2000;
-    let rangeStartAbs = absMonth(rangeStart, rangeStartYear);
-    const feeAbs = absMonth(challan.feeMonth, feeYear);
-    if (rangeStartAbs > feeAbs) {
-      rangeStartAbs = absMonth(rangeStart, defaultRangeStartYear);
+    const paidUp = computePaidUpToAbs(challan, (Number(challan.amountPaid) || 0) - (Number(challan.annualPaid) || 0));
+    let candidateAbs;
+    if (paidUp) {
+      // Paid all the way through feeMonth (e.g. a small fine/shortfall remains on the
+      // last month) -> arrears start on feeMonth itself; otherwise the month after paidUp.
+      candidateAbs = paidUp.abs >= feeAbs ? feeAbs : paidUp.abs + 1;
+    } else if (challan.paidUpToMonth && MONTHS.includes(challan.paidUpToMonth)) {
+      const candidate = challan.paidUpToMonth === challan.feeMonth
+        ? challan.feeMonth
+        : monthAfter(challan.paidUpToMonth);
+      let candidateYear = feeYear;
+      candidateAbs = absMonth(candidate, candidateYear);
+      if (candidateAbs > feeAbs) {
+        candidateAbs = absMonth(candidate, candidateYear - 1);
+      } else if (candidateAbs < rangeStartAbs) {
+        candidateAbs = absMonth(candidate, candidateYear + 1);
+      }
+    } else {
+      candidateAbs = rangeStartAbs;
     }
 
-    const candidate = outstandingStartMonth(challan);
-
-    // Try feeYear first — correct for same-year ranges and for candidates that
-    // fall in the range's END year (e.g. Feb 2026 in "Aug 25 to Aug 26").
-    // Shift by −1 when the candidate overshoots the challan's own month
-    // (calendar-year-wrap case: range ends Jan, candidate is December).
-    // Shift by +1 (rare) when the candidate undershoots the range start.
-    let candidateYear = feeYear;
-    let candidateAbs = absMonth(candidate, candidateYear);
-    if (candidateAbs > feeAbs) {
-      candidateYear--;
-      candidateAbs = absMonth(candidate, candidateYear);
-    } else if (candidateAbs < rangeStartAbs) {
-      candidateYear++;
-      candidateAbs = absMonth(candidate, candidateYear);
-    }
-
-    return { abs: candidateAbs, month: candidate };
+    return { abs: candidateAbs, month: MONTHS[((candidateAbs % 12) + 12) % 12] || rangeStart };
   };
 
   // The last month a challan's unpaid monthly balance accounts for.
@@ -222,29 +231,8 @@ const getPreviousDues = async (studentId, currentSession, session, currentFeeMon
     challansToCarryForward.push(challan);
 
     // Months this challan has already billed (paid or not) must never be re-billed
-    // as gaps, so mark its FULL labelled range as covered.
-    //
-    // WHY parseStartYear here (not the simple <= guard)?
-    // The <= guard (`rangeStartIdx <= feeIdx ? feeYear : feeYear - 1`) only
-    // handles a single calendar-year wrap. When start and end share the SAME
-    // month name but are in DIFFERENT years ("Aug 25 to Aug 26") the condition
-    // is 7 <= 7 = true, so it returns feeYear (2026) — covering only the one
-    // month Aug 2026 instead of the full 13-month window Aug 2025 → Aug 2026.
-    // parseStartYear reads the year encoded in the label ("25" → 2025) and is
-    // used as an override precisely for this case.
-    let challanFeeYear = Number(challan.feeYear) || new Date().getFullYear();
-    if (challanFeeYear < 100) challanFeeYear += 2000;
-    const feeIdx = MONTHS.indexOf(challan.feeMonth);
-    const rangeStart = parseStartMonth(challan.dueMonthRange, challan.feeMonth);
-    const rangeStartIdx = MONTHS.indexOf(rangeStart);
-    const defaultRangeStartYear = rangeStartIdx <= feeIdx ? challanFeeYear : challanFeeYear - 1;
-    let rangeStartYear = parseStartYear(challan.dueMonthRange, defaultRangeStartYear);
-    if (rangeStartYear < 100) rangeStartYear += 2000;
-    let rangeStartAbs = absMonth(rangeStart, rangeStartYear);
-    const challanFeeAbs = absMonth(challan.feeMonth, challanFeeYear);
-    if (rangeStartAbs > challanFeeAbs) {
-      rangeStartAbs = absMonth(rangeStart, defaultRangeStartYear);
-    }
+    // as gaps, so mark its FULL resolved range as covered.
+    const { rangeStartAbs, feeAbs: challanFeeAbs } = effectiveRangeWindow(challan);
     for (let m = rangeStartAbs; m <= challanFeeAbs; m++) coveredMonths.add(m);
 
     trackUnpaidEnd(challan);
@@ -912,10 +900,7 @@ const getFees = async (req, res) => {
       }
       f.campusName = f.campusInfo?.name || '';
       if (f.campusInfo) f.campus = f.campusInfo;
-      f.dueMonthRange = resolveAccurateDueMonthRange(f);
-      const computedPaidUp = computePaidUpToMonth(f, (Number(f.amountPaid) || 0) - (Number(f.annualPaid) || 0));
-      if (computedPaidUp) f.paidUpToMonth = computedPaidUp;
-      return f;
+      return formatChallanMonths(f);
     });
 
     res.json({
@@ -951,10 +936,7 @@ const getStudentFees = async (req, res) => {
 
     const formatted = fees.map(f => {
       const doc = f.toJSON();
-      doc.dueMonthRange = resolveAccurateDueMonthRange(doc);
-      const computedPaidUp = computePaidUpToMonth(doc, (Number(doc.amountPaid) || 0) - (Number(doc.annualPaid) || 0));
-      if (computedPaidUp) doc.paidUpToMonth = computedPaidUp;
-      return doc;
+      return formatChallanMonths(doc);
     });
       
     res.json(formatted);
@@ -984,10 +966,7 @@ const getDues = async (req, res) => {
         doc.student.class = doc.studentAcademicRecord?.className;
         doc.student.section = doc.studentAcademicRecord?.section;
       }
-      doc.dueMonthRange = resolveAccurateDueMonthRange(doc);
-      const computedPaidUp = computePaidUpToMonth(doc, (Number(doc.amountPaid) || 0) - (Number(doc.annualPaid) || 0));
-      if (computedPaidUp) doc.paidUpToMonth = computedPaidUp;
-      return doc;
+      return formatChallanMonths(doc);
     });
       
     res.json(formatted);
@@ -1168,9 +1147,7 @@ const getFee = async (req, res) => {
 
     const doc = fee.toJSON();
     doc.campusName = fee.campus?.name || doc.student?.currentCampus?.name || '';
-    doc.dueMonthRange = resolveAccurateDueMonthRange(doc);
-    const computedPaidUp = computePaidUpToMonth(doc, (Number(doc.amountPaid) || 0) - (Number(doc.annualPaid) || 0));
-    if (computedPaidUp) doc.paidUpToMonth = computedPaidUp;
+    formatChallanMonths(doc);
     if (doc.student) {
       doc.student.class = doc.studentAcademicRecord?.className;
       doc.student.section = doc.studentAcademicRecord?.section;

@@ -58,17 +58,26 @@ export const computePaidUpToMonth = (fee, monthlyPaid) => {
   const recurring = (Number(fee.tuitionFee) || 0) + (Number(fee.transportFee) || 0) + (Number(fee.miscFee) || 0);
   if (recurring <= 0) return null;
 
-  const startMonth = parseStartMonth(fee.dueMonthRange, fee.feeMonth);
+  const effectiveRange = (!fee.isOpeningBalance && fee.dueMonthRange !== 'Previous Arrears')
+    ? resolveAccurateDueMonthRange(fee)
+    : fee.dueMonthRange;
+
+  const startMonth = parseStartMonth(effectiveRange, fee.feeMonth);
   const startIdx = MONTHS.indexOf(startMonth);
   const feeIdx = MONTHS.indexOf(fee.feeMonth);
   if (startIdx < 0 || feeIdx < 0) return null;
 
-  const feeYear = Number(fee.feeYear) || new Date().getFullYear();
+  let feeYear = Number(fee.feeYear) || new Date().getFullYear();
+  if (feeYear < 100) feeYear += 2000;
   const defaultStartYear = startIdx <= feeIdx ? feeYear : feeYear - 1;
-  const startYear = parseStartYear(fee.dueMonthRange, defaultStartYear);
+  let startYear = parseStartYear(effectiveRange, defaultStartYear);
+  if (startYear < 100) startYear += 2000;
 
-  const startAbs = absMonth(startMonth, startYear);
+  let startAbs = absMonth(startMonth, startYear);
   const feeAbs = absMonth(fee.feeMonth, feeYear);
+  if (startAbs > feeAbs) {
+    startAbs = absMonth(startMonth, defaultStartYear);
+  }
   const totalMonths = Math.max(1, feeAbs - startAbs + 1);
 
   const effectiveSettled = (Number(paid) || 0) + (Number(fee.discount) || 0);
@@ -193,37 +202,43 @@ export const resolveAccurateDueMonthRange = (fee) => {
   const range = fee.dueMonthRange;
   if (range === 'Previous Arrears') return 'Previous Arrears';
   const feeMonth = fee.feeMonth;
-  const feeYear = Number(fee.feeYear) || new Date().getFullYear();
+  let feeYear = Number(fee.feeYear) || new Date().getFullYear();
+  if (feeYear < 100) feeYear += 2000;
   const prevDues = Number(fee.previousDues) || 0;
   const recurring = (Number(fee.tuitionFee) || 0) + (Number(fee.transportFee) || 0) + (Number(fee.miscFee) || 0);
 
-  const startMonth = fee.arrearsFromMonth || parseStartMonth(range, feeMonth);
-  const startIdx = MONTHS.indexOf(startMonth);
+  let startMonth = fee.arrearsFromMonth || parseStartMonth(range, feeMonth);
+  let startIdx = MONTHS.indexOf(startMonth);
   const feeIdx = MONTHS.indexOf(feeMonth);
 
   if (startIdx < 0 || feeIdx < 0) return range || `${feeMonth} ${shortYear(feeYear)}`;
 
   let startYear = parseStartYear(range, null);
+  const defaultStartYear = startIdx <= feeIdx ? feeYear : feeYear - 1;
+  if (!startYear || absMonth(startMonth, startYear) > absMonth(feeMonth, feeYear)) {
+    startYear = defaultStartYear;
+  }
 
-  if (prevDues > 0 && recurring > 0) {
-    const monthsOfDues = Math.round(prevDues / recurring);
-    const hasCurrentMonth = recurring > 0 && ((fee.tuitionFee || 0) + (fee.transportFee || 0) + (fee.miscFee || 0)) > 0;
+  if (!fee.isOpeningBalance && prevDues > 0 && recurring > 0) {
+    const monthsOfDues = Math.floor(prevDues / recurring);
+    const hasCurrentMonth = ((fee.tuitionFee || 0) + (fee.transportFee || 0) + (fee.miscFee || 0)) > 0;
     const totalMonths = hasCurrentMonth ? monthsOfDues + 1 : monthsOfDues;
-    
+
     if (totalMonths > 1) {
       const currentAbs = absMonth(feeMonth, feeYear);
       const inferredStartAbs = currentAbs - totalMonths + 1;
       const calculatedStartYear = Math.floor(inferredStartAbs / 12);
-      
-      const spanInSameYear = (feeIdx - startIdx + 1 + 12) % 12 || 12;
-      if (totalMonths > spanInSameYear || calculatedStartYear < feeYear) {
-        startYear = calculatedStartYear;
+      const recordedStartAbs = absMonth(startMonth, startYear);
+
+      if (recordedStartAbs > inferredStartAbs) {
+        if (startYear > calculatedStartYear && absMonth(startMonth, calculatedStartYear) <= inferredStartAbs) {
+          startYear = calculatedStartYear;
+        } else {
+          startMonth = MONTHS[((inferredStartAbs % 12) + 12) % 12];
+          startYear = calculatedStartYear;
+        }
       }
     }
-  }
-
-  if (!startYear) {
-    startYear = startIdx <= feeIdx ? feeYear : feeYear - 1;
   }
 
   if (startMonth === feeMonth && startYear === feeYear) {

@@ -31,6 +31,7 @@ const blankForm = () => {
     examFee: 0,
     transportFee: 0,
     miscFee: 0,
+    discount: 0,
     previousDues: 0,
     // Annual fee is opt-in per challan.
     chargeAnnualFee: false,
@@ -72,6 +73,7 @@ export default function IndividualChallanModal({ open, onClose, onSaved, feeReco
         examFee: feeRecord.examFee || 0,
         transportFee: feeRecord.transportFee || 0,
         miscFee: feeRecord.miscFee || 0,
+        discount: feeRecord.discount || 0,
         previousDues: feeRecord.previousDues || 0,
         chargeAnnualFee: (feeRecord.annualFee || 0) > 0,
         annualFee: feeRecord.annualFee || 0,
@@ -190,7 +192,9 @@ export default function IndividualChallanModal({ open, onClose, onSaved, feeReco
     (Number(form.tuitionFee) || 0) + (Number(form.examFee) || 0) +
     (Number(form.transportFee) || 0) + (Number(form.miscFee) || 0) +
     annualCharge +
-    (isEdit ? (Number(form.previousDues) || 0) + (Number(form.previousAnnualDues) || 0) : 0);
+    (isEdit
+      ? (Number(form.previousDues) || 0) + (Number(form.previousAnnualDues) || 0) + (Number(feeRecord?.lateFine) || 0) - Math.max(0, Number(form.discount) || 0)
+      : 0);
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -214,6 +218,7 @@ export default function IndividualChallanModal({ open, onClose, onSaved, feeReco
           examFee: Number(form.examFee) || 0,
           transportFee: Number(form.transportFee) || 0,
           miscFee: Number(form.miscFee) || 0,
+          discount: Math.max(0, Number(form.discount) || 0),
           annualFee: annualCharge,
           previousDues: Number(form.previousDues) || 0,
           previousAnnualDues: Number(form.previousAnnualDues) || 0,
@@ -448,7 +453,7 @@ export default function IndividualChallanModal({ open, onClose, onSaved, feeReco
           </div>
 
           {isEdit && (
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
               <div>
                 <label className="block text-xs font-medium t-muted mb-1">Previous Dues (monthly)</label>
                 <input type="number" value={form.previousDues} onChange={e => setNum('previousDues', e.target.value)} className="w-full text-sm border rounded-lg px-3 py-2 bg-surface-2" />
@@ -456,6 +461,10 @@ export default function IndividualChallanModal({ open, onClose, onSaved, feeReco
               <div>
                 <label className="block text-xs font-medium t-muted mb-1">Previous Annual Fee</label>
                 <input type="number" value={form.previousAnnualDues} onChange={e => setNum('previousAnnualDues', e.target.value)} className="w-full text-sm border rounded-lg px-3 py-2 bg-surface-2" />
+              </div>
+              <div>
+                <label className="block text-xs font-medium t-muted mb-1">Discount (Rs.)</label>
+                <input type="number" min="0" value={form.discount} onChange={e => setNum('discount', e.target.value)} className="w-full text-sm border rounded-lg px-3 py-2 bg-surface-2" />
               </div>
             </div>
           )}

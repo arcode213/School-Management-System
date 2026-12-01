@@ -82,31 +82,43 @@ const monthAfter = (monthName) => MONTHS[(MONTHS.indexOf(monthName) + 1) % 12];
 // `monthlyPaid` is the share of the payment allocated to the MONTHLY bucket (see
 // the FeeRecord pre-save hook). Annual-fee money must be excluded or it would
 // inflate the month count. Falls back to amountPaid when not supplied.
-const computePaidUpToMonth = (fee, monthlyPaid) => {
+// Year-aware counterpart to computePaidUpToMonth. Returns { abs, month, year }
+// so multi-year spans (e.g. June 25 to Oct 26) never confuse October 2025 with
+// October 2026 during carry-forward. Always resolves the effective range first so
+// stale startYears on older challans cannot shrink the period.
+const computePaidUpToAbs = (fee, monthlyPaid) => {
   if (!fee) return null;
+  const feeIdx = MONTHS.indexOf(fee.feeMonth);
+  if (feeIdx < 0) return null;
+  let feeYear = Number(fee.feeYear) || new Date().getFullYear();
+  if (feeYear < 100) feeYear += 2000;
+  const feeAbs = absMonth(fee.feeMonth, feeYear);
+
   // If the monthly balance is already 0 (or less), all monthly charges on this challan are settled
   if (fee.monthlyBalance !== undefined && fee.monthlyBalance !== null && fee.monthlyBalance <= 0) {
-    return fee.feeMonth;
+    return { abs: feeAbs, month: fee.feeMonth, year: feeYear };
   }
   if (fee.balance !== undefined && fee.balance !== null && fee.balance <= 0) {
-    return fee.feeMonth;
+    return { abs: feeAbs, month: fee.feeMonth, year: feeYear };
   }
 
   const paid = monthlyPaid === undefined || monthlyPaid === null ? fee.amountPaid : monthlyPaid;
   const recurring = (Number(fee.tuitionFee) || 0) + (Number(fee.transportFee) || 0) + (Number(fee.miscFee) || 0);
   if (recurring <= 0) return null;
 
-  const startMonth = parseStartMonth(fee.dueMonthRange, fee.feeMonth);
-  const startIdx = MONTHS.indexOf(startMonth);
-  const feeIdx = MONTHS.indexOf(fee.feeMonth);
-  if (startIdx < 0 || feeIdx < 0) return null;
+  const effectiveRange = (!fee.isOpeningBalance && fee.dueMonthRange !== 'Previous Arrears')
+    ? resolveAccurateDueMonthRange(fee)
+    : fee.dueMonthRange;
 
-  const feeYear = Number(fee.feeYear) || new Date().getFullYear();
+  const startMonth = parseStartMonth(effectiveRange, fee.feeMonth);
+  const startIdx = MONTHS.indexOf(startMonth);
+  if (startIdx < 0) return null;
+
   const defaultStartYear = startIdx <= feeIdx ? feeYear : feeYear - 1;
-  const startYear = parseStartYear(fee.dueMonthRange, defaultStartYear);
+  let startYear = parseStartYear(effectiveRange, defaultStartYear);
+  if (startYear < 100) startYear += 2000;
 
   let startAbs = absMonth(startMonth, startYear);
-  const feeAbs = absMonth(fee.feeMonth, feeYear);
   if (startAbs > feeAbs) {
     startAbs = absMonth(startMonth, defaultStartYear);
   }
@@ -118,10 +130,19 @@ const computePaidUpToMonth = (fee, monthlyPaid) => {
 
   const monthsPaid = Math.floor(effectiveSettled / recurring);
   if (monthsPaid < 1) return null;
-  if (monthsPaid >= totalMonths) return fee.feeMonth;
+  if (monthsPaid >= totalMonths) return { abs: feeAbs, month: fee.feeMonth, year: feeYear };
 
   const paidUpAbs = startAbs + monthsPaid - 1;
-  return MONTHS[((paidUpAbs % 12) + 12) % 12];
+  return {
+    abs: paidUpAbs,
+    month: MONTHS[((paidUpAbs % 12) + 12) % 12],
+    year: Math.floor(paidUpAbs / 12),
+  };
+};
+
+const computePaidUpToMonth = (fee, monthlyPaid) => {
+  const res = computePaidUpToAbs(fee, monthlyPaid);
+  return res ? res.month : null;
 };
 
 // ─── Opening-arrears period helpers ────────────────────────────────────────────
@@ -285,34 +306,43 @@ const resolveAccurateDueMonthRange = (fee) => {
   const prevDues = Number(fee.previousDues) || 0;
   const recurring = (Number(fee.tuitionFee) || 0) + (Number(fee.transportFee) || 0) + (Number(fee.miscFee) || 0);
 
-  const startMonth = fee.arrearsFromMonth || parseStartMonth(range, feeMonth);
-  const startIdx = MONTHS.indexOf(startMonth);
+  let startMonth = fee.arrearsFromMonth || parseStartMonth(range, feeMonth);
+  let startIdx = MONTHS.indexOf(startMonth);
   const feeIdx = MONTHS.indexOf(feeMonth);
 
   if (startIdx < 0 || feeIdx < 0) return range || `${feeMonth} ${shortYear(feeYear)}`;
 
   let startYear = parseStartYear(range, null);
+  const defaultStartYear = startIdx <= feeIdx ? feeYear : feeYear - 1;
+  if (!startYear || absMonth(startMonth, startYear) > absMonth(feeMonth, feeYear)) {
+    startYear = defaultStartYear;
+  }
 
-  if (prevDues > 0 && recurring > 0) {
-    const monthsOfDues = Math.round(prevDues / recurring);
-    const hasCurrentMonth = recurring > 0 && ((fee.tuitionFee || 0) + (fee.transportFee || 0) + (fee.miscFee || 0)) > 0;
+  if (!fee.isOpeningBalance && prevDues > 0 && recurring > 0) {
+    // Use floor so an exam fee or late fine rolled into arrears never invents
+    // an extra month; when previousDues is an exact multiple, floor === exact.
+    const monthsOfDues = Math.floor(prevDues / recurring);
+    const hasCurrentMonth = ((fee.tuitionFee || 0) + (fee.transportFee || 0) + (fee.miscFee || 0)) > 0;
     const totalMonths = hasCurrentMonth ? monthsOfDues + 1 : monthsOfDues;
-    
+
     if (totalMonths > 1) {
       const currentAbs = absMonth(feeMonth, feeYear);
       const inferredStartAbs = currentAbs - totalMonths + 1;
       const calculatedStartYear = Math.floor(inferredStartAbs / 12);
-      
-      const spanInSameYear = (feeIdx - startIdx + 1 + 12) % 12 || 12;
-      if (totalMonths > spanInSameYear || calculatedStartYear < feeYear) {
-        startYear = calculatedStartYear;
+      const recordedStartAbs = absMonth(startMonth, startYear);
+
+      if (recordedStartAbs > inferredStartAbs) {
+        // Keep startMonth when pushing its year back already covers the full
+        // arrears span (e.g. "June 26" -> "June 25" with slight prior discount);
+        // otherwise snap both month and year to the true start inferred from dues.
+        if (startYear > calculatedStartYear && absMonth(startMonth, calculatedStartYear) <= inferredStartAbs) {
+          startYear = calculatedStartYear;
+        } else {
+          startMonth = MONTHS[((inferredStartAbs % 12) + 12) % 12];
+          startYear = calculatedStartYear;
+        }
       }
     }
-  }
-
-  const defaultStartYear = startIdx <= feeIdx ? feeYear : feeYear - 1;
-  if (!startYear || absMonth(startMonth, startYear) > absMonth(feeMonth, feeYear)) {
-    startYear = defaultStartYear;
   }
 
   if (startMonth === feeMonth && startYear === feeYear) {
@@ -323,6 +353,7 @@ const resolveAccurateDueMonthRange = (fee) => {
 };
 
 module.exports = {
-  MONTHS, parseStartMonth, parseStartYear, buildDueMonthRange, absMonth, monthAfter, computePaidUpToMonth,
+  MONTHS, parseStartMonth, parseStartYear, buildDueMonthRange, absMonth, monthAfter,
+  computePaidUpToMonth, computePaidUpToAbs,
   parseFlexibleDate, buildArrearsPeriod, monthNameIndex, resolveAccurateDueMonthRange,
 };

@@ -1,5 +1,5 @@
 import { COPY_OFFSET_X, DEFAULT_CALIBRATION } from '../utils/challanCalibration';
-import { MONTHS, parseStartMonth } from '../utils/feeMonths';
+import { MONTHS, parseStartMonth, resolveAccurateDueMonthRange } from '../utils/feeMonths';
 import { useAppContext } from '../context/AppContext';
 
 const fmt = (n) => Number(n || 0).toLocaleString();
@@ -49,11 +49,18 @@ const normalize = (fee, campuses = [], currentCampusId = null) => {
     let start = null;
     let end = null;
 
+    const resolvedRange = fee.isOpeningBalance ? fee.dueMonthRange : resolveAccurateDueMonthRange(fee);
+    const resolvedStart = resolvedRange && resolvedRange !== 'Previous Arrears'
+      ? parseStartMonth(resolvedRange, fee.feeMonth)
+      : null;
+
     if (MONTHS.includes(fee.arrearsFromMonth)) {
-      start = fee.arrearsFromMonth;
+      start = (!fee.isOpeningBalance && resolvedStart && resolvedStart !== fee.feeMonth)
+        ? resolvedStart
+        : fee.arrearsFromMonth;
       end = MONTHS.includes(fee.arrearsToMonth) ? fee.arrearsToMonth : start;
     } else if (MONTHS.includes(fee.feeMonth)) {
-      const inferredStart = parseStartMonth(fee.dueMonthRange, fee.feeMonth);
+      const inferredStart = parseStartMonth(resolvedRange, fee.feeMonth);
       if (inferredStart && (arrearsOnly || inferredStart !== fee.feeMonth)) {
         start = inferredStart;
         end = arrearsOnly ? fee.feeMonth : monthBefore(fee.feeMonth);
